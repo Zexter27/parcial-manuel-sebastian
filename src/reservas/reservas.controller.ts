@@ -37,6 +37,10 @@ export class ReservasController {
     status: 400,
     description: 'Cupos insuficientes o evento inactivo',
   })
+  @ApiResponse({
+    status: 409,
+    description: 'El usuario ya tiene una reserva activa para este evento',
+  })
   @ApiResponse({ status: 404, description: 'Evento no encontrado' })
   create(
     @Body() createReservaDto: CreateReservaDto,

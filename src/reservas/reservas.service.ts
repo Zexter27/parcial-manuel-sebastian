@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -9,7 +10,7 @@ import { Repository } from 'typeorm';
 import { EstadoReserva } from '../common/enums/estado-reserva.enum';
 import { Rol } from '../common/enums/rol.enum';
 import type { AuthenticatedUser } from '../common/decorators/current-user.decorator';
-import { EventosService } from '../eventos/eventos.service';
+import { Evento } from '../eventos/entities/evento.entity';
 import { UsuariosService } from '../usuarios/usuarios.service';
 import { CreateReservaDto } from './dto/create-reserva.dto';
 import { Reserva } from './entities/reserva.entity';
@@ -19,7 +20,6 @@ export class ReservasService {
   constructor(
     @InjectRepository(Reserva)
     private readonly reservaRepository: Repository<Reserva>,
-    private readonly eventosService: EventosService,
     private readonly usuariosService: UsuariosService,
   ) {}
 
@@ -28,34 +28,59 @@ export class ReservasService {
     usuarioId: number,
   ): Promise<Reserva> {
     const cantidadPersonas = createReservaDto.cantidadPersonas ?? 1;
-    const evento = await this.eventosService.findOne(createReservaDto.eventoId);
-
-    if (!evento.activo) {
-      throw new BadRequestException(
-        'El evento no está disponible para reservas',
-      );
-    }
-
-    if (evento.cupos < cantidadPersonas) {
-      throw new BadRequestException(
-        `No hay suficientes cupos disponibles. Cupos restantes: ${evento.cupos}`,
-      );
-    }
-
     const usuario = await this.usuariosService.findOne(usuarioId);
-    await this.eventosService.descontarCupos(evento, cantidadPersonas);
-
     const codigo = `RES-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
 
-    const reserva = this.reservaRepository.create({
-      codigo,
-      cantidadPersonas,
-      estado: EstadoReserva.CONFIRMADA,
-      evento,
-      usuario,
-    });
+    return this.reservaRepository.manager.transaction(async (manager) => {
+      const evento = await manager.findOne(Evento, {
+        where: { id: createReservaDto.eventoId },
+        lock: { mode: 'pessimistic_write' },
+      });
 
-    return this.reservaRepository.save(reserva);
+      if (!evento) {
+        throw new NotFoundException(
+          `Evento con ID ${createReservaDto.eventoId} no encontrado`,
+        );
+      }
+
+      if (!evento.activo) {
+        throw new BadRequestException(
+          'El evento no está disponible para reservas',
+        );
+      }
+
+      const reservaActiva = await manager.findOne(Reserva, {
+        where: {
+          usuario: { id: usuarioId },
+          evento: { id: evento.id },
+          estado: EstadoReserva.CONFIRMADA,
+        },
+      });
+
+      if (reservaActiva) {
+        throw new ConflictException(
+          'Ya tienes una reserva activa para este evento',
+        );
+      }
+
+      if (evento.cupos < cantidadPersonas) {
+        throw new BadRequestException(
+          `No hay suficientes cupos disponibles. Cupos restantes: ${evento.cupos}`,
+        );
+      }
+
+      evento.cupos -= cantidadPersonas;
+      const reserva = manager.create(Reserva, {
+        codigo,
+        cantidadPersonas,
+        estado: EstadoReserva.CONFIRMADA,
+        evento,
+        usuario,
+      });
+
+      await manager.save(evento);
+      return manager.save(reserva);
+    });
   }
 
   async findAll(): Promise<Reserva[]> {
@@ -69,33 +94,53 @@ export class ReservasService {
     id: number,
     user: AuthenticatedUser,
   ): Promise<Reserva> {
-    const reserva = await this.reservaRepository.findOne({
+    const reservaInicial = await this.reservaRepository.findOne({
       where: { id },
-      relations: { usuario: true, evento: true },
+      relations: { evento: true },
     });
 
-    if (!reserva) {
+    if (!reservaInicial) {
       throw new NotFoundException(`Reserva con ID ${id} no encontrada`);
     }
 
-    if (user.rol !== Rol.ADMIN && reserva.usuario.id !== user.id) {
-      throw new ForbiddenException(
-        'Solo el propietario de la reserva o un administrador puede cancelarla',
-      );
-    }
+    return this.reservaRepository.manager.transaction(async (manager) => {
+      const evento = await manager.findOne(Evento, {
+        where: { id: reservaInicial.evento.id },
+        lock: { mode: 'pessimistic_write' },
+      });
 
-    if (reserva.estado === EstadoReserva.CANCELADA) {
-      throw new BadRequestException('La reserva ya fue cancelada');
-    }
+      if (!evento) {
+        throw new NotFoundException(
+          `Evento con ID ${reservaInicial.evento.id} no encontrado`,
+        );
+      }
 
-    reserva.estado = EstadoReserva.CANCELADA;
-    reserva.evento.cupos += reserva.cantidadPersonas;
+      const reserva = await manager.findOne(Reserva, {
+        where: { id },
+        relations: { usuario: true },
+        lock: { mode: 'pessimistic_write' },
+      });
 
-    await this.reservaRepository.manager.transaction(async (manager) => {
-      await manager.save(reserva.evento);
-      await manager.save(reserva);
+      if (!reserva) {
+        throw new NotFoundException(`Reserva con ID ${id} no encontrada`);
+      }
+
+      if (user.rol !== Rol.ADMIN && reserva.usuario.id !== user.id) {
+        throw new ForbiddenException(
+          'Solo el propietario de la reserva o un administrador puede cancelarla',
+        );
+      }
+
+      if (reserva.estado === EstadoReserva.CANCELADA) {
+        throw new BadRequestException('La reserva ya fue cancelada');
+      }
+
+      reserva.estado = EstadoReserva.CANCELADA;
+      reserva.evento = evento;
+      evento.cupos += reserva.cantidadPersonas;
+
+      await manager.save(evento);
+      return manager.save(reserva);
     });
-
-    return reserva;
   }
 }
